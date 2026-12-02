@@ -7,6 +7,8 @@
 import hashlib
 import time
 
+import pytest
+
 import auth
 
 
@@ -114,3 +116,52 @@ def test_check_user_legacy_sha256_hash_gets_upgraded(monkeypatch):
     new_hash = patched.get("password_hash", "")
     assert "$" in new_hash, "升级后应该是salt$digest格式，不再是裸sha256"
     assert new_hash != legacy_hash
+
+
+@pytest.mark.parametrize("failure", ["unconfigured", "connection", "http"])
+def test_account_lookup_distinguishes_outage_from_bad_credentials(monkeypatch, failure):
+    if failure == "unconfigured":
+        monkeypatch.delenv("SUPABASE_URL", raising=False)
+        monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("SUPABASE_URL", "https://auth.example.invalid")
+        monkeypatch.setenv("SUPABASE_KEY", "test")
+        if failure == "connection":
+            def get(*args, **kwargs):
+                raise auth.requests.ConnectionError("test outage")
+        else:
+            def get(*args, **kwargs):
+                response = auth.requests.Response()
+                response.status_code = 503
+                return response
+        monkeypatch.setattr(auth.requests, "get", get)
+    with pytest.raises(auth.AuthUnavailable, match="账号服务暂时不可用"):
+        auth._check_user("a@example.invalid", "test-password")
+
+
+def test_failed_writes_do_not_report_registration_or_session_success(monkeypatch):
+    monkeypatch.setattr(auth, "_sb_post", lambda table, data: False)
+    monkeypatch.setattr(auth, "_sb_delete", lambda table, params: True)
+    with pytest.raises(auth.AuthUnavailable):
+        auth._register_user("a@example.invalid", "test-hash")
+    with pytest.raises(auth.AuthUnavailable):
+        auth._create_token("a@example.invalid")
+
+
+def test_api_register_and_login_report_storage_write_failure(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api
+
+    monkeypatch.setattr(auth, "_sb_post", lambda table, data: False)
+    monkeypatch.setattr(auth, "_sb_get", lambda table, params: [])
+    monkeypatch.setattr(auth, "_sb_delete", lambda table, params: True)
+    client = TestClient(api.app)
+    credentials = {"email": "a@example.invalid", "password": "test-password"}
+
+    response = client.post("/api/auth/register", json=credentials)
+    assert response.status_code == 503
+
+    monkeypatch.setattr(auth, "_check_user", lambda email, password: (True, ""))
+    response = client.post("/api/auth/login", json=credentials)
+    assert response.status_code == 503
+    assert not response.cookies

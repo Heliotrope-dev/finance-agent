@@ -118,7 +118,7 @@ import portfolio_risk
 import sim_metrics
 import ipo_calc
 from auth import (
-    _check_user, _register_user, _create_token, _validate_token,
+    AuthUnavailable, _check_user, _register_user, _create_token, _validate_token,
     _invalidate_token, _hash_pw, _user_exists,
 )
 from theme import UP_COLOR, DOWN_COLOR, NEUTRAL_COLOR, OK_COLOR, BAD_COLOR, HOLD_COLOR, WATCH_COLOR
@@ -284,9 +284,12 @@ def _show_login_page():
             _em = st.text_input("邮箱", key="li_email", placeholder="your@email.com")
             _pw = st.text_input("密码", type="password", key="li_pw")
             if st.button("登录", type="primary", use_container_width=True, key="do_login"):
-                _ok, _msg = _check_user(_em, _pw)
+                try:
+                    _ok, _msg = _check_user(_em, _pw)
+                    _tok = _create_token(_em) if _ok else None
+                except AuthUnavailable as _e:
+                    _ok, _msg = False, str(_e)
                 if _ok:
-                    _tok = _create_token(_em)
                     # token 不写进 st.query_params——7天免登录凭证常驻在可见地址栏里
                     # 会被Nginx access log/浏览器历史明文留存。当次会话靠session_state
                     # 就够了，后续每个卡片链接会通过_auth_qs()从session_state重新
@@ -320,14 +323,15 @@ def _show_login_page():
                     st.error("密码至少6位")
                 elif _rpw != _rpw2:
                     st.error("两次密码不一致")
-                elif _user_exists(_rem):
-                    st.error("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
                 else:
                     try:
-                        _register_user(_rem, _hash_pw(_rpw))
-                        st.success("注册成功，请切换到登录标签页")
-                    except Exception as _e:
-                        st.error(f"注册失败：{_e}")
+                        if _user_exists(_rem):
+                            st.error("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
+                        else:
+                            _register_user(_rem, _hash_pw(_rpw))
+                            st.success("注册成功，请切换到登录标签页")
+                    except AuthUnavailable as _e:
+                        st.error(str(_e))
 
 
 # ── 记住登录（Cookie，7天）───────────────────────────────────────────────

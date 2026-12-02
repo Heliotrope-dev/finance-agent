@@ -1,5 +1,6 @@
 streamlit==1.59.2
 akshare==1.18.64
+fastapi==0.141.1
 baostock==0.9.3
 pandas==3.0.3
 requests==2.34.2

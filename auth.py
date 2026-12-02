@@ -16,6 +16,11 @@ _LOCKOUT_THRESHOLD = 5
 _LOCKOUT_SECONDS = 60
 
 
+class AuthUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("账号服务暂时不可用，请稍后重试")
+
+
 def _sb_url() -> str:
     url = os.environ.get("SUPABASE_URL", "")
     return url.rstrip("/") + "/rest/v1" if url else ""
@@ -32,12 +37,16 @@ def _sb_ready() -> bool:
 
 def _sb_get(table: str, params: dict) -> list:
     if not _sb_ready():
-        return []
+        raise AuthUnavailable()
     try:
         r = requests.get(f"{_sb_url()}/{table}", headers=_sb_headers(), params=params, timeout=8)
-        return r.json() if r.ok else []
-    except Exception:
-        return []
+        r.raise_for_status()
+        rows = r.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise AuthUnavailable() from exc
+    if not isinstance(rows, list):
+        raise AuthUnavailable()
+    return rows
 
 
 def _sb_post(table: str, data) -> bool:
@@ -143,8 +152,9 @@ def _check_user(email: str, pw: str) -> tuple:
     return False, "邮箱或密码不正确"
 
 
-def _register_user(email: str, pw_hash: str):
-    _sb_post("users", {"email": email, "password_hash": pw_hash})
+def _register_user(email: str, pw_hash: str) -> None:
+    if not _sb_post("users", {"email": email, "password_hash": pw_hash}):
+        raise AuthUnavailable()
 
 
 def _create_token(email: str) -> str:
@@ -152,14 +162,18 @@ def _create_token(email: str) -> str:
     now = datetime.now(timezone.utc)
     exp = (now + timedelta(days=_TOKEN_DAYS)).isoformat()
     _sb_delete("sessions", {"email": f"eq.{email}", "expires_at": f"lt.{now.isoformat()}"})
-    _sb_post("sessions", {"token": token, "email": email, "expires_at": exp})
+    if not _sb_post("sessions", {"token": token, "email": email, "expires_at": exp}):
+        raise AuthUnavailable()
     return token
 
 
 def _validate_token(token: str):
-    rows = _sb_get("sessions", {
-        "token": f"eq.{token}", "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}", "select": "email"
-    })
+    try:
+        rows = _sb_get("sessions", {
+            "token": f"eq.{token}", "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}", "select": "email"
+        })
+    except AuthUnavailable:
+        return None
     return rows[0]["email"] if rows else None
 
 
