@@ -165,3 +165,100 @@ def test_api_register_and_login_report_storage_write_failure(monkeypatch):
     response = client.post("/api/auth/login", json=credentials)
     assert response.status_code == 503
     assert not response.cookies
+
+
+@pytest.fixture
+def local_accounts(tmp_path, monkeypatch):
+    import auth_store
+
+    directory = tmp_path / "accounts"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setenv("FINANCE_AUTH_DB", str(directory / "auth.sqlite"))
+    auth_store.initialize()
+    return auth_store
+
+
+def test_invite_binds_email_and_is_consumed_once(local_accounts):
+    from concurrent.futures import ThreadPoolExecutor
+
+    email = "Owner@example.invalid"
+    invite = local_accounts.issue_invite(email)
+    password = "test-password-for-owner"
+
+    with pytest.raises(auth.RegistrationRejected):
+        auth.register_local_user(email.lower(), password, invite)
+
+    def register():
+        try:
+            auth.register_local_user(email, password, invite)
+        except auth.RegistrationRejected:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: register(), range(2))) == [False, True]
+
+    assert auth._check_user(email, password) == (True, "")
+    with pytest.raises(ValueError, match="already exists"):
+        local_accounts.issue_invite(email)
+
+
+def test_expired_invitation_and_session_are_rejected(local_accounts):
+    email = "owner@example.invalid"
+    password = "test-password-for-owner"
+    invite = local_accounts.issue_invite(email)
+    with local_accounts.connect(write=True) as conn:
+        conn.execute("UPDATE invites SET expires_at = '2000-01-01' WHERE email = ?", (email,))
+    with pytest.raises(auth.RegistrationRejected):
+        auth.register_local_user(email, password, invite)
+    auth.register_local_user(email, password, local_accounts.issue_invite(email))
+    token = auth._create_token(email)
+    with local_accounts.connect(write=True) as conn:
+        row = conn.execute("SELECT digest FROM sessions").fetchone()
+        assert row["digest"] == local_accounts.digest(token)
+        conn.execute("UPDATE sessions SET expires_at = '2000-01-01'")
+    assert auth._validate_token(token) is None
+
+
+def test_api_invite_login_me_and_logout(local_accounts):
+    from fastapi.testclient import TestClient
+    import api
+
+    client = TestClient(api.app, base_url="https://testserver")
+    email = "owner@example.invalid"
+    credentials = {"email": email, "password": "test-password-for-owner"}
+
+    assert client.post("/api/auth/register", json=credentials).status_code == 400
+    invite = local_accounts.issue_invite(email)
+    assert client.post("/api/auth/register", json={**credentials, "invite": invite}).status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
+    response = client.post("/api/auth/login", json=credentials)
+    assert response.status_code == 200
+    assert client.get("/api/auth/me").json() == {"email": email}
+    assert client.post("/api/auth/logout").status_code == 200
+    assert auth._validate_token(response.json()["token"]) is None
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_missing_local_store_never_falls_back_to_supabase(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    path = tmp_path / "missing.sqlite"
+    monkeypatch.setenv("FINANCE_AUTH_DB", str(path))
+    with pytest.raises(auth.AuthUnavailable):
+        auth._check_user("owner@example.invalid", "test-password-for-owner")
+    assert auth._validate_token("token") is None
+    assert not path.exists()
+
+
+def test_recovered_email_reads_existing_watchlist(local_accounts, tmp_path, monkeypatch):
+    import tracker
+
+    monkeypatch.setattr(tracker, "_DB_PATH", tmp_path / "tracker.sqlite")
+    monkeypatch.setattr(tracker, "_db_initialized", False)
+    email = "Owner@example.invalid"
+    assert tracker.add_watch_only(email, "AAPL", "Apple", "US")
+    assert tracker.add_watch_only("other@example.invalid", "MSFT", "Microsoft", "US")
+
+    auth.register_local_user(email, "local-test-password", local_accounts.issue_invite(email))
+    verified_email = auth._validate_token(auth._create_token(email))
+    assert [row["symbol"] for row in tracker.get_positions(verified_email)] == ["AAPL"]

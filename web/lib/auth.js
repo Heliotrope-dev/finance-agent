@@ -98,8 +98,8 @@ export async function login(email, password) {
   return data;
 }
 
-export async function register(email, password) {
-  return post("/api/auth/register", { email, password });
+export async function register(email, password, invite) {
+  return post("/api/auth/register", { email, password, invite });
 }
 
 export async function logout() {

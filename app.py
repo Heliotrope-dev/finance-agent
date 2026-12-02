@@ -118,7 +118,8 @@ import portfolio_risk
 import sim_metrics
 import ipo_calc
 from auth import (
-    AuthUnavailable, _check_user, _register_user, _create_token, _validate_token,
+    AuthUnavailable, RegistrationRejected, register_local_user, uses_local_accounts,
+    _check_user, _register_user, _create_token, _validate_token,
     _invalidate_token, _hash_pw, _user_exists,
 )
 from theme import UP_COLOR, DOWN_COLOR, NEUTRAL_COLOR, OK_COLOR, BAD_COLOR, HOLD_COLOR, WATCH_COLOR
@@ -314,7 +315,10 @@ def _show_login_page():
                     st.error(_msg)
         with tab_r:
             _rem = st.text_input("邮箱", key="reg_email", placeholder="your@email.com")
-            _rpw = st.text_input("密码（至少6位）", type="password", key="reg_pw")
+            _local_accounts = uses_local_accounts()
+            _invite = st.text_input("一次性邀请码", type="password", key="reg_invite") if _local_accounts else ""
+            _password_label = "密码（12至256位）" if _local_accounts else "密码（至少6位）"
+            _rpw = st.text_input(_password_label, type="password", key="reg_pw")
             _rpw2 = st.text_input("确认密码", type="password", key="reg_pw2")
             if st.button("注册账号", type="primary", use_container_width=True, key="do_reg"):
                 if not _rem or "@" not in _rem:
@@ -325,12 +329,14 @@ def _show_login_page():
                     st.error("两次密码不一致")
                 else:
                     try:
-                        if _user_exists(_rem):
-                            st.error("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
+                        if _local_accounts:
+                            register_local_user(_rem, _rpw, _invite)
+                        elif _user_exists(_rem):
+                            raise RegistrationRejected("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
                         else:
                             _register_user(_rem, _hash_pw(_rpw))
-                            st.success("注册成功，请切换到登录标签页")
-                    except AuthUnavailable as _e:
+                        st.success("注册成功，请切换到登录标签页")
+                    except (AuthUnavailable, RegistrationRejected) as _e:
                         st.error(str(_e))
 
 
@@ -4485,7 +4491,12 @@ def _render_my_page():
             if st.button("退出登录", key="_my_logout"):
                 _tok = st.session_state.pop("_token", None)
                 if _tok:
-                    _invalidate_token(_tok)
+                    try:
+                        _invalidate_token(_tok)
+                    except AuthUnavailable:
+                        st.error("暂时无法退出登录，请稍后重试")
+                        st.session_state["_token"] = _tok
+                        return
                 try:
                     del st.query_params["_auth"]
                 except Exception:
