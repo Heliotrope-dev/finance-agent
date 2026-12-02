@@ -59,7 +59,6 @@ from data_sources import (
     get_multi_index_snapshot,
     get_multi_index_snapshot_slow,
     load_home_map_cache,
-    load_warm_macro,
     load_warm_news,
     get_market_breadth,
     get_limit_pool,
@@ -2098,36 +2097,24 @@ def _render_index_top_movers(market: str, index_name: str = ""):
                 st.rerun()
 
 
+# Production refreshes the shared overview snapshot every 15 minutes.
+_OVERVIEW_SNAPSHOT_MAX_AGE = 20 * 60
+
+
+def _show_overview_snapshot_time(snapshot: dict, label: str = "指数") -> None:
+    generated = datetime.fromtimestamp(snapshot["fetched_at"], _CN_TZ)
+    st.caption(f"{label}快照生成于 {generated:%m-%d %H:%M}（北京时间）")
+
+
 @st.fragment
 def _render_index_snapshot(mkt_code: str):
-    """"行情"tab顶部的指数快照卡片。做成fragment的原因见_render_a_share_overview
-    开头的注释——本质是同一个问题：这几个区块以前全挤在同一段代码里，点其中
-    任何一个的交互按钮都会连带其余区块一起重新拉一遍数据。
-
-    之前试过给这个fragment加run_every=3做涨跌闪烁，结果导致"从行情切到
-    持仓"出现页面残留——猜测是这个fragment自己的自动刷新定时器切换页面
-    后仍在后台继续触发，把已经不该存在的旧内容重新塞回DOM里。残留问题
-    优先级更高，撤回run_every，闪烁效果的代码保留（不会触发，也无副作用），
-    等找到不会导致残留的方案再说。
-
-    2026-08-30修复第一版：这个页面本身就是要给"较新"的行情数据，get_multi_
-    index_snapshot偶尔慢（港股/美股实测出现过接近10秒），点市场切换时
-    Streamlit整页rerun，在数据回来之前页面停在上一个市场的旧卡片上、没有
-    任何提示，用户会以为看到的还是新选市场的数据，其实是没刷新的旧数字——
-    比单纯等待更容易造成误导。加个spinner，至少明确告诉用户"正在查，这
-    不是最终结果"。
-
-    2026-08-30修复第二版：跟用户明确确认过，接受首页地图那份预热缓存
-    （warm_home_cache.py每分钟更新，最多1分钟旧）的新鲜度用来换稳定秒开，
-    这里改成优先读同一份缓存（load_home_map_cache）——三处（首页地图/
-    这里/AI咨询窗）现在共用同一份数据，不用各自另开一条查询路径。缓存
-    没有或太旧（预热脚本没跑上）才退回上面第一版那套spinner+实时查询。
-    """
-    cached = load_home_map_cache(max_age_sec=90)
-    if cached:
-        idx_list = cached["snaps"].get(mkt_code, [])
+    """Show the shared index snapshot; fetch live if this market is missing."""
+    cached = load_home_map_cache(max_age_sec=_OVERVIEW_SNAPSHOT_MAX_AGE)
+    idx_list = (cached or {}).get("snaps", {}).get(mkt_code, [])
+    if idx_list:
+        _show_overview_snapshot_time(cached)
     else:
-        with st.spinner(f"加载{mkt_code}行情..."):
+        with st.spinner(f"加载{mkt_code}行情…"):
             try:
                 idx_list = get_multi_index_snapshot(mkt_code)
             except Exception:
@@ -2514,7 +2501,6 @@ def _render_market_extras(market: str):
             )
 
 
-@st.fragment
 @st.cache_data(ttl=3600, show_spinner=False)
 def _macro_spark_closes(name: str, hour_key: str) -> tuple:
     """宏观条那六张卡的 7 日迷你走势数据。
@@ -2535,35 +2521,6 @@ def _macro_spark_closes(name: str, hour_key: str) -> tuple:
         return ()
 
 
-def _macro_sparkline(name: str, color: str) -> str:
-    """宏观卡片里那条无轴无网格的 7 日线。"""
-    return _build_sparkline_svg(
-        list(_macro_spark_closes(name, cn_now().strftime("%Y%m%d%H"))),
-        color, width=72, height=22,
-    )
-
-
-def _warm_macro_sparklines(names: list[str]) -> None:
-    """把这六条走势并发预热进缓存，再让渲染循环逐个去读（那时全是内存命中）。
-
-    2026-09-13。加完走势线之后实测首页冷加载从 8.9 秒涨到 15 秒，其中 3.46 秒
-    是这六条——每条 0.5 秒的 Yahoo 请求，在渲染循环里一条接一条串着跑。
-    六个互不相干的网络请求没有理由排队。
-
-    为什么不直接在循环里并发：_macro_spark_closes 是 @st.cache_data，缓存的
-    写入必须发生在 Streamlit 的脚本线程上下文里才算数。所以这里先并发**预热**
-    （子线程里调用同一个函数，缓存由它自己写），循环里再正常调用一次拿结果。
-    预热失败也无所谓，循环里那次照样会去取，只是退回串行。
-    """
-    _hour = cn_now().strftime("%Y%m%d%H")
-    try:
-        _run_concurrent_with_deadline(
-            names, lambda n: _macro_spark_closes(n, _hour), timeout=6, max_workers=6,
-        )
-    except Exception:
-        pass
-
-
 @st.fragment
 def _render_macro_strip():
     """行情页顶部的跨资产温度计：VIX / 美债10年期 / 美元指数 / 黄金 / 原油 / 铜。
@@ -2576,23 +2533,28 @@ def _render_macro_strip():
     放在市场单选之上：这一条跟选沪深/港股/美股无关，它是全球共用的背景板。
     挂在某个市场下面会让人误以为"这是美股的VIX"。
     """
-    # 先读预热缓存（warm_home_cache.py 每分钟写一次）。这六项是全站共享、
-    # 跟访客是谁无关的数据，实时查要 0.66 秒，没有理由让每个访客各付一遍。
-    # 预热文件缺失/太旧才退回实时查。
-    rows = load_warm_macro()
-    try:
-        rows = rows or get_macro_dashboard()
-    except Exception:
-        rows = None
+    cached = load_home_map_cache(max_age_sec=_OVERVIEW_SNAPSHOT_MAX_AGE)
+    rows = (cached or {}).get("macro")
+    if rows:
+        _show_overview_snapshot_time(cached, label="宏观")
+    else:
+        try:
+            rows = get_macro_dashboard()
+        except Exception:
+            rows = None
     if not rows:
         return
 
-    # 六条走势先并发预热，下面循环里再读就是内存命中。不预热的话六个各 0.5 秒
-    # 的请求会在循环里串着跑，实测给首页冷加载加了 3.46 秒。
-    _warm_macro_sparklines(list(rows.keys()))
+    # Use only the results that arrive before the deadline. Missing charts can
+    # fall back to a dash while the quotes still render.
+    names = list(rows)
+    hour = cn_now().strftime("%Y%m%d%H")
+    sparklines = _run_concurrent_with_deadline(
+        names, lambda name: _macro_spark_closes(name, hour), timeout=1.5, max_workers=6,
+    )
 
     cards = []
-    for name, r in rows.items():
+    for index, (name, r) in enumerate(rows.items()):
         chg, unit = r.get("涨跌"), r.get("单位") or ""
         if chg is None:
             continue
@@ -2623,6 +2585,7 @@ def _render_macro_strip():
         # 首页最上面，是当"今天市场大环境是什么状态"的背景板用的——一个孤立
         # 的点位回答不了这个问题，读者得自己记得昨天是多少。
         # 加一条无轴无网格的 7 日线，这一条就从"数字"变成"状态"。
+        sparkline = _build_sparkline_svg(list(sparklines.get(index) or ()), color, width=72, height=22)
         cards.append(
             f"<a class='macro-card-link' href='{href}' target='_self'>"
             f"<div style='font-size:var(--fs-xs);color:var(--fa-muted);white-space:nowrap'>"
@@ -2632,7 +2595,7 @@ def _render_macro_strip():
             f"<div style='font-size:var(--fs-xs);color:{color};"
             f"font-variant-numeric:tabular-nums'>{delta_txt}</div>"
             f"{unit_html}"
-            f"<div style='margin-top:5px'>{_macro_sparkline(name, color)}</div>"
+            f"<div style='margin-top:5px'>{sparkline}</div>"
             f"</a>"
         )
     if not cards:
@@ -3036,41 +2999,22 @@ def _render_home_map():
     服务端快照，不会跳动。道琼斯没有单独放在地图标记里（见
     _HOME_MAP_MARKERS 的说明，美股只保留标普+纳斯达克两个）。
 
-    2026-08-30修复第一版：原来这里直接调get_multi_index_snapshot（3秒缓存，
-    内部又是刻意串行拉，见该函数docstring），三个市场顺序叠加，实测
-    经常20秒以上打不开首页——而且这段等待期间是一片空白，连个转圈动画
-    都没有，用户反馈"很多地方长时间显示加载中，卡死在那边很丑"。这正是
-    assistant.py早先复用错函数踩过的同一个坑（见get_multi_index_
-    snapshot_slow的docstring）——首页地图跟AI助手一样，都是"打开时
-    查一次快照，不需要3秒级跳动"的场景（4个核心指数本来就有独立的
-    浏览器JS每3秒直接跳动，不依赖这次服务端快照），换成60秒缓存的
-    _slow版本+并发（用已有的_run_concurrent_with_deadline，8秒截止），
-    一个市场慢/卡不连累另外两个。这一版把20秒压到3秒左右，但"3秒"仍然是
-    每个访问者都要付的成本。
-
-    2026-08-30修复第二版：加了warm_home_cache.py，每分钟由系统crontab
-    独立跑一次（不是Streamlit进程自己的定时任务），把三个市场+国际指数
-    提前查好写进data/home_map_cache.json。这里改成优先读这个文件——
-    读到90秒以内的新鲜数据就直接用，完全不用等网络，只有文件缺失/太旧
-    （预热脚本没跑上）时才退回上面第一版那套并发查+8秒截止的兜底路径，
-    不会比修复前更差。详见warm_home_cache.py开头的说明（包括这么做的
-    代价：预热脚本会不看有没有真人访问都固定按分钟去查免费接口）。
     """
-    snaps: dict[str, list[dict]] = {}
-    global_idx: dict = {}
-    cached = load_home_map_cache(max_age_sec=90)
-    if cached:
+    cached = load_home_map_cache(max_age_sec=_OVERVIEW_SNAPSHOT_MAX_AGE)
+    if cached and (any(cached["snaps"].values()) or cached["global_idx"]):
         snaps, global_idx = cached["snaps"], cached["global_idx"]
+        _show_overview_snapshot_time(cached)
     else:
-        with st.spinner("加载全球指数..."):
+        markets = ["A", "HK", "US"]
+        with st.spinner("加载全球指数…"):
             snap_results = _run_concurrent_with_deadline(
-                ["A", "HK", "US"], get_multi_index_snapshot_slow, timeout=8, max_workers=3
+                [*markets, "GLOBAL"],
+                lambda market: get_global_indices() if market == "GLOBAL"
+                else get_multi_index_snapshot_slow(market),
+                timeout=8, max_workers=4,
             )
-        snaps = dict(zip(["A", "HK", "US"], [snap_results.get(i, []) for i in range(3)]))
-        try:
-            global_idx = get_global_indices()
-        except Exception:
-            global_idx = {}
+        snaps = {market: snap_results.get(i) or [] for i, market in enumerate(markets)}
+        global_idx = snap_results.get(len(markets)) or {}
 
     # 地图图标点进对应指数详情页——只有恒生指数/上证指数/标普500/纳斯达克100这4个
     # 有真正的详情页数据支撑（_MULTI_INDICES里的A/HK/US市场，K线/成分股/AI分析全套都有）。
@@ -6032,7 +5976,7 @@ def _render_home_page():
     st.divider()
     st.markdown("**今日重磅消息**")
     # 同上，头条也走预热缓存——实时查 0.97 秒，而它比行情更没有秒级意义。
-    news = load_warm_news()
+    news = load_warm_news(max_age_sec=_OVERVIEW_SNAPSHOT_MAX_AGE)
     try:
         news = news if news is not None else get_hot_market_news()
     except Exception:
@@ -6054,13 +5998,18 @@ def _render_home_page():
     news = news.sort_values("日期", ascending=False, na_position="last")
 
     show_n = 30 if st.session_state.get("_home_news_expand") else 10
-    _hot_names = _get_hot_stock_names()
+    # The news prefetch already records which movers matched each story.
+    # Highlight those names without querying all four movers lists again.
+
     # 资讯不再一条一个带边框的卡片。十条新闻十个方框，方框本身就是这一段最大
     # 的视觉噪声，而且跟页面上其它列表（自选/排行榜/决策记录）已经统一成的
     # 发丝线平铺行不是一套。这里直接用一个 div 画行，连 st.container 都省了。
     for _, row in news.head(show_n).iterrows():
         _title = _strip_news_boilerplate(row["summary"])
-        _title_style = _news_title_style(_title, _hot_names)
+        related = row.get("related")
+        if not isinstance(related, str):
+            related = ""
+        _title_style = _news_title_style(_title, set(related.split("、")) - {""})
         st.markdown(
             f"<div style='padding:11px 2px;border-bottom:1px solid var(--fa-border)'>"
             f"<a href='{_safe_href(row['url'])}' target='_blank' style='{_title_style};text-decoration:none'>{_esc(_title)}</a>"
@@ -6069,7 +6018,7 @@ def _render_home_page():
             # "资讯关联化"）。这批新闻本来就是拿当天真实异动的股票名当关键词
             # 搜的，related 就是那个关键词本身，是事实不是AI推断的关联；
             # 没有这个字段（老缓存/兜底数据源）就照旧只显示分类和日期。
-            + (f"影响：{_esc(row.get('related'))} · " if row.get("related") else "")
+            + (f"关联：{_esc(related)} · " if related else "")
             + f"{_esc(row.get('tag',''))} · {_esc(row.get('日期') or '-')}</div></div>",
             unsafe_allow_html=True,
         )
