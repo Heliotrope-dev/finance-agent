@@ -29,9 +29,10 @@ def test_2027_is_covered():
     assert trading_calendar.is_trading_day("HK", dt.date(2027, 2, 8)) is False
 
 
-def test_coverage_warnings_flag_missing_or_provisional_years():
+def test_coverage_warnings_flag_missing_years():
     w = trading_calendar.coverage_warnings(dt.date(2026, 11, 2))
-    assert any("HK 2027" in x and "暂定" in x for x in w)
+    assert any("A 2027" in x and "缺失" in x for x in w)
+    assert not any("HK 2027" in x for x in w)
     assert not any("US 2027" in x for x in w)
     assert any("2028" in x for x in trading_calendar.coverage_warnings(dt.date(2027, 11, 2)))
 

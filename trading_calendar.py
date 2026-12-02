@@ -20,9 +20,7 @@ HK_HOLIDAYS: dict[int, frozenset[dt.date]] = {
         dt.date(2026, 7, 1), dt.date(2026, 10, 1), dt.date(2026, 10, 19),
         dt.date(2026, 12, 25),
     }),
-    # 2027: PROVISIONAL (generated 2026-09-29 from pandas_market_calendars' HKEX calendar, which missed the
-    # 2026-04-07 substitute holiday, so treat as unverified). Replace with HKEX's official 2027 list when published
-    # and remove 2027 from PROVISIONAL_YEARS["HK"].
+    # HKEX securities-market holiday circular CT/077/26 (June 1, 2026).
     2027: frozenset({
         dt.date(2027, 1, 1), dt.date(2027, 2, 8), dt.date(2027, 2, 9),
         dt.date(2027, 3, 26), dt.date(2027, 3, 29), dt.date(2027, 4, 5),
@@ -64,7 +62,7 @@ US_HOLIDAYS: dict[int, frozenset[dt.date]] = {
 
 # years whose table is not yet confirmed against the exchange's official list
 PROVISIONAL_YEARS: dict[str, frozenset[int]] = {
-    "HK": frozenset({2027}), "US": frozenset(), "A": frozenset(),
+    "HK": frozenset(), "US": frozenset(), "A": frozenset(),
 }
 
 
