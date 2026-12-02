@@ -34,7 +34,7 @@ export default function AuthGate({ children }) {
 
 function LoginForm() {
   const [mode, setMode] = useState("login"); // login | register
-  const [form, setForm] = useState({ email: "", pw: "", pw2: "" });
+  const [form, setForm] = useState({ email: "", pw: "", pw2: "", invite: "" });
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null); // {type: "error"|"ok", text}
 
@@ -66,9 +66,9 @@ function LoginForm() {
         // 登录成功不用做别的：login() 会广播，AuthGate 重新确认身份后
         // 直接渲染内容。
       } else {
-        await register(form.email, form.pw);
+        await register(form.email, form.pw, form.invite);
         setMode("login");
-        setForm({ email: form.email, pw: "", pw2: "" });
+        setForm({ email: form.email, pw: "", pw2: "", invite: "" });
         setMsg({ type: "ok", text: "注册成功，用这个邮箱登录" });
       }
     } catch (err) {
@@ -146,6 +146,17 @@ function LoginForm() {
           />
         )}
 
+        {mode === "register" && (
+          <Field
+            id="auth-invite"
+            label="一次性邀请码（如管理员提供）"
+            type="password"
+            value={form.invite}
+            onChange={set("invite")}
+            autoComplete="off"
+          />
+        )}
+
         {msg && (
           <div
             className="text-[0.78rem]"
@@ -172,14 +183,6 @@ function LoginForm() {
         </button>
       </form>
 
-      <p
-        className="mt-5 text-center text-[0.72rem] leading-relaxed"
-        style={{ color: "var(--fa-faint)" }}
-      >
-        跟 math-agent 共用同一套账号，
-        <br />
-        那边注册过这里可以直接登录。
-      </p>
     </div>
   );
 }

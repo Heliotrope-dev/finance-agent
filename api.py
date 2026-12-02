@@ -62,9 +62,7 @@ app.add_middleware(
 _EMAIL = advisor._EMAIL
 
 # ── 认证 ────────────────────────────────────────────────────────────────
-# 沿用 auth.py 那一套（Supabase users/sessions 表，7 天 token），跟
-# math-agent 共用账号体系，也跟 Streamlit 版共用——同一个 token 在两边都
-# 认，迁移期用户不用在两个前端各登一次。
+# 跟 Streamlit 版共用 auth.py 的账号库和 7 天登录凭证。
 #
 # token 从两个地方取，优先 Authorization 头：
 # - Authorization: Bearer <token>：新前端 fetch 时显式带上，跨源也能用；
@@ -102,17 +100,19 @@ class LoginBody(BaseModel):
 class RegisterBody(BaseModel):
     email: str
     password: str
+    invite: str = ""
 
 
 @app.post("/api/auth/login")
 def login(body: LoginBody, response: Response) -> dict:
-    ok, msg = auth._check_user(body.email, body.password)
-    if not ok:
-        # 401 而不是 400：前端靠状态码区分"密码错"和"参数不合法"。
-        # 文案原样透传 auth.py 的——那边刻意把"邮箱不存在"和"密码错"统一
-        # 成同一句来防账号枚举，这里不要好心拆开。
-        raise HTTPException(status_code=401, detail=msg)
-    token = auth._create_token(body.email)
+    try:
+        ok, msg = auth._check_user(body.email, body.password)
+        if not ok:
+            # 邮箱不存在与密码错误共用提示，避免泄露账号是否存在。
+            raise HTTPException(status_code=401, detail=msg)
+        token = auth._create_token(body.email)
+    except auth.AuthUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     # 同时下发 cookie：静态导出的前端没有服务端，cookie 是"下次打开还在
     # 登录态"最省事的一条路，而且跟 Streamlit 版写的是同一个名字，两边
     # 互认。Secure 只在 https 下有意义，本地 http 开发时浏览器会忽略它，
@@ -132,15 +132,20 @@ def register(body: RegisterBody) -> dict:
         raise HTTPException(status_code=400, detail="请输入有效邮箱")
     if len(body.password) < 6:
         raise HTTPException(status_code=400, detail="密码至少6位")
-    if auth._user_exists(body.email):
-        raise HTTPException(
-            status_code=409,
-            detail="该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）",
-        )
     try:
-        auth._register_user(body.email, auth._hash_pw(body.password))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"注册失败：{exc}") from exc
+        if auth.uses_local_accounts():
+            auth.register_local_user(body.email, body.password, body.invite)
+        elif auth._user_exists(body.email):
+            raise HTTPException(
+                status_code=409,
+                detail="该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）",
+            )
+        else:
+            auth._register_user(body.email, auth._hash_pw(body.password))
+    except auth.RegistrationRejected as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except auth.AuthUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"ok": True}
 
 
@@ -148,7 +153,10 @@ def register(body: RegisterBody) -> dict:
 def logout(request: Request, response: Response) -> dict:
     token = _token_from(request)
     if token:
-        auth._invalidate_token(token)
+        try:
+            auth._invalidate_token(token)
+        except auth.AuthUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     response.delete_cookie(_COOKIE_NAME, path="/")
     return {"ok": True}
 

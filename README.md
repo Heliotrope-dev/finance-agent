@@ -73,6 +73,19 @@ streamlit run app.py
 
 在 `.streamlit/secrets.toml` 配置本地的模型、数据库和可选数据源凭据。该文件不得提交。需要港美股实时数据时，在本机运行 Futu OpenD；服务不可用时，应用会以可用的延迟数据或降级状态展示，而不会把缺失数据伪装成实时行情。
 
+### 独立账号库
+
+需要把 Invest Agent 的登录从共享 Supabase 切换到独立账号库时，用运行 Streamlit 和投资 API 的服务用户创建账号库。两个进程使用同一个 `FINANCE_AUTH_DB` 绝对路径，放在服务用户独享的目录。
+
+```bash
+install -d -m 700 /path/to/private-auth
+export FINANCE_AUTH_DB=/path/to/private-auth/accounts.sqlite
+python auth_store.py init
+python auth_store.py invite 'verified-owner@example.com'
+```
+
+邀请前核实账号归属。恢复旧持仓或自选时，邮箱须与旧记录完全相同，包括大小写。将邀请码通过私密渠道交给账号主人，由本人在“注册”页设置密码。邀请码一小时内有效，只能成功使用一次。切换后原有会话需要重新登录；原 Supabase 密码不会导入。请单独备份账号库。
+
 ## 重要边界
 
 - `shares = 0` 表示自选，`shares > 0` 才表示真实持仓。

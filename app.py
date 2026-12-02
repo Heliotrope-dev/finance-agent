@@ -118,6 +118,7 @@ import portfolio_risk
 import sim_metrics
 import ipo_calc
 from auth import (
+    AuthUnavailable, RegistrationRejected, register_local_user, uses_local_accounts,
     _check_user, _register_user, _create_token, _validate_token,
     _invalidate_token, _hash_pw, _user_exists,
 )
@@ -284,9 +285,12 @@ def _show_login_page():
             _em = st.text_input("邮箱", key="li_email", placeholder="your@email.com")
             _pw = st.text_input("密码", type="password", key="li_pw")
             if st.button("登录", type="primary", use_container_width=True, key="do_login"):
-                _ok, _msg = _check_user(_em, _pw)
+                try:
+                    _ok, _msg = _check_user(_em, _pw)
+                    _tok = _create_token(_em) if _ok else None
+                except AuthUnavailable as _e:
+                    _ok, _msg = False, str(_e)
                 if _ok:
-                    _tok = _create_token(_em)
                     # token 不写进 st.query_params——7天免登录凭证常驻在可见地址栏里
                     # 会被Nginx access log/浏览器历史明文留存。当次会话靠session_state
                     # 就够了，后续每个卡片链接会通过_auth_qs()从session_state重新
@@ -311,7 +315,10 @@ def _show_login_page():
                     st.error(_msg)
         with tab_r:
             _rem = st.text_input("邮箱", key="reg_email", placeholder="your@email.com")
-            _rpw = st.text_input("密码（至少6位）", type="password", key="reg_pw")
+            _local_accounts = uses_local_accounts()
+            _invite = st.text_input("一次性邀请码", type="password", key="reg_invite") if _local_accounts else ""
+            _password_label = "密码（12至256位）" if _local_accounts else "密码（至少6位）"
+            _rpw = st.text_input(_password_label, type="password", key="reg_pw")
             _rpw2 = st.text_input("确认密码", type="password", key="reg_pw2")
             if st.button("注册账号", type="primary", use_container_width=True, key="do_reg"):
                 if not _rem or "@" not in _rem:
@@ -320,14 +327,17 @@ def _show_login_page():
                     st.error("密码至少6位")
                 elif _rpw != _rpw2:
                     st.error("两次密码不一致")
-                elif _user_exists(_rem):
-                    st.error("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
                 else:
                     try:
-                        _register_user(_rem, _hash_pw(_rpw))
+                        if _local_accounts:
+                            register_local_user(_rem, _rpw, _invite)
+                        elif _user_exists(_rem):
+                            raise RegistrationRejected("该邮箱已注册（跟 math-agent 共用同一套账号，那边注册过这里也能直接登）")
+                        else:
+                            _register_user(_rem, _hash_pw(_rpw))
                         st.success("注册成功，请切换到登录标签页")
-                    except Exception as _e:
-                        st.error(f"注册失败：{_e}")
+                    except (AuthUnavailable, RegistrationRejected) as _e:
+                        st.error(str(_e))
 
 
 # ── 记住登录（Cookie，7天）───────────────────────────────────────────────
@@ -4481,7 +4491,12 @@ def _render_my_page():
             if st.button("退出登录", key="_my_logout"):
                 _tok = st.session_state.pop("_token", None)
                 if _tok:
-                    _invalidate_token(_tok)
+                    try:
+                        _invalidate_token(_tok)
+                    except AuthUnavailable:
+                        st.error("暂时无法退出登录，请稍后重试")
+                        st.session_state["_token"] = _tok
+                        return
                 try:
                     del st.query_params["_auth"]
                 except Exception:
