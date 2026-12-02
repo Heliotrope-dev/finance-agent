@@ -274,12 +274,10 @@ def _show_login_page():
     )
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
-        # 2026-08-25：游客模式入口按用户要求关掉了，安全优先——下面
-        # guest_mode 相关的分支逻辑（第367行的登录墙判断、持仓/关注/AI分析
-        # 历史那几处 if not logged_in 的降级展示）都还留着，只是没有任何
-        # 入口能把 guest_mode 置成 True 了，全站恢复成"不登录什么都看不到"。
-        # 如果以后要重新开放访客浏览，把下面这个按钮加回来就行，不用重写
-        # 其它地方的判断逻辑。
+        if st.button("返回公开行情", key="_cancel_login"):
+            st.session_state.pop("_login_requested", None)
+            st.session_state["_active_section"] = "首页"
+            st.rerun()
         tab_l, tab_r = st.tabs(["登录", "注册"])
         with tab_l:
             _em = st.text_input("邮箱", key="li_email", placeholder="your@email.com")
@@ -296,6 +294,7 @@ def _show_login_page():
                     # 就够了，后续每个卡片链接会通过_auth_qs()从session_state重新
                     # 拼一份，不依赖当前地址栏残留的这一份。
                     st.session_state["logged_in"] = True
+                    st.session_state.pop("_login_requested", None)
                     st.session_state["user_email"] = _em
                     st.session_state["_token"] = _tok
                     # localStorage继续写一份留作兜底/legacy；Cookie才是"下次
@@ -398,7 +397,7 @@ if _stored_token and not st.session_state.get("logged_in"):
             height=1,
         )
 
-if not st.session_state.get("logged_in") and not st.session_state.get("guest_mode"):
+if not st.session_state.get("logged_in") and st.session_state.get("_login_requested"):
     _show_login_page()
     st.stop()
 
@@ -3865,13 +3864,6 @@ def _render_home_portfolio_action():
     """
     st.markdown("**资产配置行动清单**")
 
-    if not st.session_state.get("logged_in"):
-        st.caption("登录并添加持仓后，AI 会结合最新行情/新闻判断这些持仓摆在一起是否合理、要不要对冲、要不要加减仓。")
-        if st.button("登录 / 注册", key="home_action_login"):
-            st.session_state["guest_mode"] = False
-            st.rerun()
-        return
-
     _email = st.session_state.get("user_email")
     positions = get_positions(_email) if _email else []
     holding_items = [p for p in positions if (p.get("shares") or 0) > 0]
@@ -4508,6 +4500,8 @@ def _render_my_page():
                 )
                 st.session_state["logged_in"] = False
                 st.session_state.pop("user_email", None)
+                st.session_state.pop("_assistant_context", None)
+                st.session_state.pop("_assistant_messages", None)
                 st.rerun()
     else:
         ov = {}
@@ -4515,12 +4509,12 @@ def _render_my_page():
         acc_col.markdown(
             "<div style='font-size:var(--fs-md);font-weight:600;color:var(--fa-text)'>游客模式</div>"
             "<div style='font-size:var(--fs-xs);color:var(--fa-faint);margin-top:3px'>"
-            "行情、详情页、AI分析都能看；自选、持仓和判断记录需要登录</div>",
+            "首页、行情及标的资料可公开浏览。登录后可管理个人数据。</div>",
             unsafe_allow_html=True,
         )
         with btn_col:
             if st.button("登录 / 注册", key="_my_login", type="primary"):
-                st.session_state["guest_mode"] = False
+                st.session_state["_login_requested"] = True
                 st.rerun()
 
     if logged_in:
@@ -5686,10 +5680,9 @@ def _render_event_calendar():
             for pp in get_positions(_em):
                 if pp.get("market") == "US":
                     _watch.add(str(pp.get("symbol", "")).upper())
-        for _mk, _rows in (get_latest_advice(limit_per_market=5) or {}).items():
-            if _mk == "US":
-                for _r in _rows or []:
-                    _watch.add(str(_r.get("symbol", "")).upper())
+        if st.session_state.get("logged_in"):
+            for _r in (get_latest_advice(limit_per_market=5) or {}).get("US", []) or []:
+                _watch.add(str(_r.get("symbol", "")).upper())
     except Exception:
         pass
     try:
@@ -5999,9 +5992,10 @@ def _render_home_page():
     _render_home_map()
 
     st.divider()
-    _render_home_portfolio_action()
-    st.divider()
-    _render_advice_section()
+    if st.session_state.get("logged_in"):
+        _render_home_portfolio_action()
+        st.divider()
+        _render_advice_section()
     _render_macro_briefs()
     _render_event_calendar()
     # 三个市场的新股收进一组标签，而不是竖着排三段——竖排的话首页要多滚三屏，
@@ -6551,7 +6545,8 @@ def _render_stock_detail(symbol: str, market: str, name: str):
     expand_key = f"_detail_expand_{symbol}_{market}"
     st.divider()
     if not st.session_state.get(expand_key):
-        if st.button("浏览更多（新闻 · AI 分析）", key=f"_detail_expand_btn_{symbol}_{market}", use_container_width=True):
+        label = "浏览更多（新闻 · AI 分析）" if st.session_state.get("logged_in") else "浏览更多资讯"
+        if st.button(label, key=f"_detail_expand_btn_{symbol}_{market}", use_container_width=True):
             st.session_state[expand_key] = True
             st.rerun()
         return
@@ -6575,6 +6570,9 @@ def _render_stock_detail(symbol: str, market: str, name: str):
     # 机构观点排在筹码之后、AI分析之前：同样属于"事实材料"，
     # 而且是外部第三方的意见，放在我们自己AI的结论前面更合适。
     _render_institution_view(symbol, market)
+
+    if not st.session_state.get("logged_in"):
+        return
 
     st.divider()
     _head_col, _refresh_col = st.columns([5, 1])
@@ -6705,7 +6703,8 @@ def _render_index_detail(name: str, code: str, market: str):
     idx_expand_key = f"_idx_expand_{code}_{market}"
     st.divider()
     if not st.session_state.get(idx_expand_key):
-        if st.button("浏览更多（成分股 · 资讯 · AI 分析）", key=f"_idx_expand_btn_{code}_{market}", use_container_width=True):
+        label = "浏览更多（成分股 · 资讯 · AI 分析）" if st.session_state.get("logged_in") else "浏览成分股与资讯"
+        if st.button(label, key=f"_idx_expand_btn_{code}_{market}", use_container_width=True):
             st.session_state[idx_expand_key] = True
             st.rerun()
         return
@@ -6718,6 +6717,9 @@ def _render_index_detail(name: str, code: str, market: str):
 
     st.divider()
     _render_news_section(name, is_index=True)
+
+    if not st.session_state.get("logged_in"):
+        return
 
     st.divider()
     _idx_head_col, _idx_refresh_col = st.columns([5, 1])
@@ -9314,12 +9316,12 @@ else:
                     st.markdown(
                         "<div style='text-align:center;color:var(--fa-muted);padding:40px 0 10px'>"
                         "持仓管理是个人功能，需要登录后使用<br>"
-                        "<span style='font-size:var(--fs-sm)'>行情/详情页/AI分析等其它功能无需登录即可查看</span>"
+                        "<span style='font-size:var(--fs-sm)'>首页和行情可直接浏览</span>"
                         "</div>",
                         unsafe_allow_html=True,
                     )
                     if st.button("登录 / 注册", use_container_width=True):
-                        st.session_state["guest_mode"] = False
+                        st.session_state["_login_requested"] = True
                         st.rerun()
             else:
                 _email = st.session_state["user_email"]
@@ -9408,12 +9410,12 @@ else:
                     st.markdown(
                         "<div style='text-align:center;color:var(--fa-muted);padding:40px 0 10px'>"
                         "自选是个人功能，需要登录后使用<br>"
-                        "<span style='font-size:var(--fs-sm)'>行情/详情页/AI分析等其它功能无需登录即可查看</span>"
+                        "<span style='font-size:var(--fs-sm)'>首页和行情可直接浏览</span>"
                         "</div>",
                         unsafe_allow_html=True,
                     )
                     if st.button("登录 / 注册", use_container_width=True, key="_watch_login_btn"):
-                        st.session_state["guest_mode"] = False
+                        st.session_state["_login_requested"] = True
                         st.rerun()
             else:
                 _email = st.session_state["user_email"]
@@ -9493,10 +9495,17 @@ else:
             # 准确率追踪入口。底层的 analyses 表和统计口径都还在，现在由
             # "我的"页那张三行准确率表呈现；那个已经没有任何入口的 204 行
             # 渲染函数 2026-09-13 删掉了。
-            _render_ai_sim_dashboard()
+            if st.session_state.get("logged_in"):
+                _render_ai_sim_dashboard()
+            else:
+                st.caption("登录后可查看模拟账户和记录。")
+                if st.button("登录 / 注册", key="_sim_login"):
+                    st.session_state["_login_requested"] = True
+                    st.rerun()
 
         elif active_section == "我的":
             _render_my_page()
 
-        _render_ai_assistant()
+        if st.session_state.get("logged_in"):
+            _render_ai_assistant()
         _restore_section_scroll(active_section)
