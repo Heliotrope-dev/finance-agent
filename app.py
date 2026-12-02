@@ -62,6 +62,7 @@ from data_sources import (
     load_warm_news,
     get_market_breadth,
     get_limit_pool,
+    get_limit_pool_overview,
     get_hk_famous_movers,
     get_index_top_movers,
     get_southbound_flow,
@@ -288,26 +289,11 @@ def _show_login_page():
                 except AuthUnavailable as _e:
                     _ok, _msg = False, str(_e)
                 if _ok:
-                    # token 不写进 st.query_params——7天免登录凭证常驻在可见地址栏里
-                    # 会被Nginx access log/浏览器历史明文留存。当次会话靠session_state
-                    # 就够了，后续每个卡片链接会通过_auth_qs()从session_state重新
-                    # 拼一份，不依赖当前地址栏残留的这一份。
                     st.session_state["logged_in"] = True
                     st.session_state.pop("_login_requested", None)
                     st.session_state["user_email"] = _em
                     st.session_state["_token"] = _tok
-                    # localStorage继续写一份留作兜底/legacy；Cookie才是"下次
-                    # 打开自动登录"真正依赖的那条路径——见下面"记住登录"那段
-                    # 注释，st.context.cookies能在服务端直接读到它，不需要
-                    # 再靠iframe强制刷新页面（那条路已经被浏览器拦掉了）。
-                    _cv1.html(
-                        f"""<script>try{{
-                        window.parent.localStorage.setItem("fa_auth_tok","{_tok}");
-                        var d = new Date(); d.setTime(d.getTime() + 7*24*60*60*1000);
-                        window.parent.document.cookie = "fa_auth_tok={_tok}; expires=" + d.toUTCString() + "; path=/; SameSite=Lax; Secure";
-                        }}catch(e){{}}</script>""",
-                        height=1,
-                    )
+                    st.session_state["_sync_auth_cookie"] = True
                     st.rerun()
                 else:
                     st.error(_msg)
@@ -338,23 +324,11 @@ def _show_login_page():
                         st.error(str(_e))
 
 
-# ── 记住登录（Cookie，7天）───────────────────────────────────────────────
-# 之前这里是"读localStorage→塞进URL→800ms后用iframe强制刷新父页面"那一套，
-# 2026-08-28实测在当前Chrome版本下彻底失效：iframe（components.v1.html创建
-# 的沙盒iframe）读写window.parent.localStorage没问题，但
-# window.parent.location.replace(...)会被浏览器当成"沙盒iframe试图导航
-# 顶层页面"直接拦截，控制台报SecurityError——token其实一直是有效的（拿
-# 同一个token单独调用_validate_token()验证过没问题），只是浏览器根本没
-# 机会把它带着发一次新请求给服务器，页面永远卡在登录页。
-#
-# 改用Cookie：写入不需要导航权限，只需要access parent origin（跟
-# localStorage是同一类同源访问权限，已经在用了，不受上面那条限制）；
-# Cookie会由浏览器自动带在*每一次*请求里（包括第一次打开页面的那次
-# HTTP请求），服务端用Streamlit自带的st.context.cookies直接读，完全
-# 不需要JS参与"读取"这一步、也不需要强制刷新——从根上绕开了这个安全
-# 限制，而且比原来的方案更快（省掉了800ms的人为延迟和一次额外的整页
-# 重新加载）。旧的_auth query-param路径保留作为兜底（分享链接/禁用
-# Cookie的场景）。
+# Cookies are set on the completed rerun so the iframe survives login/logout.
+# Old links still route to their contents without treating the URL as a credential.
+if "_auth" in st.query_params:
+    del st.query_params["_auth"]
+
 if not st.session_state.get("logged_in"):
     _cookie_token = st.context.cookies.get("fa_auth_tok")
     if _cookie_token:
@@ -364,37 +338,19 @@ if not st.session_state.get("logged_in"):
             st.session_state["user_email"] = _auto_email
             st.session_state["_token"] = _cookie_token
 
-_stored_token = st.query_params.get("_auth", "") or ""
-if _stored_token and not st.session_state.get("logged_in"):
-    _auto_email = _validate_token(_stored_token)
-    if _auto_email:
-        st.session_state["logged_in"] = True
-        st.session_state["user_email"] = _auto_email
-        st.session_state["_token"] = _stored_token
-        _cv1.html(
-            f"""<script>
-            try {{
-                var tok = {_stored_token!r};
-                var d = new Date(); d.setTime(d.getTime() + 7*24*60*60*1000);
-                window.parent.document.cookie = "fa_auth_tok=" + encodeURIComponent(tok) + "; expires=" + d.toUTCString() + "; path=/; SameSite=Lax; Secure";
-                var url = new URL(window.parent.location.href);
-                if (url.searchParams.get('_auth')) {{
-                    url.searchParams.delete('_auth');
-                    window.parent.history.replaceState(null, '', url.toString());
-                }}
-            }} catch(e) {{}}
-            </script>""",
-            height=1,
-        )
-    else:
-        try:
-            del st.query_params["_auth"]
-        except Exception:
-            pass
-        _cv1.html(
-            '<script>try{window.parent.localStorage.removeItem("fa_auth_tok");window.parent.document.cookie="fa_auth_tok=; max-age=0; path=/";}catch(e){}</script>',
-            height=1,
-        )
+if st.session_state.pop("_sync_auth_cookie", False):
+    _browser_token = json.dumps(st.session_state.get("_token") or "")
+    _cv1.html(
+        f"""<script>
+        const token = {_browser_token};
+        try {{
+            window.parent.document.cookie = "fa_auth_tok=" + encodeURIComponent(token)
+                + "; Max-Age=" + (token ? 604800 : 0) + "; Path=/; SameSite=Lax; Secure";
+            window.parent.localStorage.removeItem("fa_auth_tok");
+        }} catch (error) {{}}
+        </script>""",
+        height=0,
+    )
 
 if not st.session_state.get("logged_in") and st.session_state.get("_login_requested"):
     _show_login_page()
@@ -449,7 +405,7 @@ def _detail_href(symbol: str, market: str, name: str, section: str | None = None
         "name": name,
         **_detail_return_context(section),
     }
-    return "?" + urllib.parse.urlencode(params) + _auth_qs()
+    return "?" + urllib.parse.urlencode(params)
 
 
 def _return_from_stock_detail() -> None:
@@ -517,7 +473,7 @@ if _route_symbol:
         st.session_state["_detail_return_section"] = st.session_state.get("_active_section", "持仓")
         _restore_detail_return_context()
     if _route_is_legacy:
-        # 旧链接带 _auth 时也只使用一次；规范 URL 不泄露可登录令牌。
+        # Convert old detail links to the current shareable URL.
         st.query_params.clear()
         st.query_params.update({"symbol": _route_symbol, "market": _route_market, "name": _route_name})
         if _from:
@@ -761,17 +717,6 @@ def _run_concurrent_with_deadline(items: list, fn, timeout: float, max_workers: 
             pass
     ex.shutdown(wait=False, cancel_futures=True)
     return results
-
-
-def _auth_qs() -> str:
-    """卡片链接的<a href="?...">会触发真正的整页导航（不是Streamlit的软rerun），
-    URL的query string会被整个替换掉——如果不把登录用的_auth token也带上，
-    跳转后session_state被清空，会先闪一下登录页，等localStorage自动登录的
-    JS再刷新一次才恢复，两次整页刷新叠加体验很差。这里统一把当前token拼进
-    每个卡片链接，跳转就是一步到位，不会闪登录页。
-    """
-    token = st.session_state.get("_token", "")
-    return f"&_auth={urllib.parse.quote(token)}" if token else ""
 
 
 def _resolve_add_symbol(q: str, market_code: str) -> str | None:
@@ -2143,7 +2088,6 @@ def _render_index_snapshot(mkt_code: str):
             f"?open_index_code={urllib.parse.quote(idx_code)}"
             f"&open_index_market={urllib.parse.quote(mkt_code)}"
             f"&open_index_name={urllib.parse.quote(idx['名称'])}"
-            f"{_auth_qs()}"
         )
         flash_key = f"_idx_snap_last_{idx['名称']}_{mkt_code}"
         prev = st.session_state.get(flash_key)
@@ -2228,28 +2172,27 @@ def _render_a_share_overview():
             st.caption(f"统计时间 {breadth['统计日期']}")
 
     st.divider()
+    date_match = re.match(r"\d{4}-\d{2}-\d{2}", str(breadth.get("统计日期", "")))
+    trade_date = date_match[0].replace("-", "") if date_match else cn_now().strftime("%Y%m%d")
     up_col, down_col = st.columns(2)
     show_n = 30 if st.session_state.get("_show_more_limit_pool") else 10
-    with up_col:
-        st.markdown("**涨停股池**")
-        try:
-            up_pool = get_limit_pool("up", show_n)
-            if up_pool is not None and not up_pool.empty:
-                _render_stock_movers_cards(up_pool, "A")
-            else:
-                st.caption("暂时没有数据。")
-        except Exception as e:
-            st.caption(f"获取失败：{e}")
-    with down_col:
-        st.markdown("**跌停股池**")
-        try:
-            down_pool = get_limit_pool("down", show_n)
-            if down_pool is not None and not down_pool.empty:
-                _render_stock_movers_cards(down_pool, "A")
-            else:
-                st.caption("暂时没有数据。")
-        except Exception as e:
-            st.caption(f"获取失败：{e}")
+    for col, kind, label in ((up_col, "up", "涨停"), (down_col, "down", "跌停")):
+        with col:
+            st.markdown(f"**{label}股池**")
+            try:
+                expected = int(float(breadth[label])) if date_match else None
+            except (KeyError, TypeError, ValueError, OverflowError):
+                expected = None
+            pool = get_limit_pool_overview(kind, trade_date, expected, show_n)
+            st.caption(f"交易日 {trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}")
+            if not pool.empty:
+                _render_stock_movers_cards(pool, "A")
+                if pool.attrs.get("quote_fallback"):
+                    st.caption("含按腾讯行情涨跌停价核验的补充记录。")
+            if expected is not None and len(pool) < min(expected, show_n):
+                st.caption(f"市场统计 {expected} 只，已核实名单 {len(pool)} 只。")
+            elif pool.empty:
+                st.caption(f"该交易日无{label}。" if expected == 0 else f"{label}名单暂未核实。")
     if not st.session_state.get("_show_more_limit_pool"):
         if st.button("显示更多（前30）", key="_more_limit_pool"):
             st.session_state["_show_more_limit_pool"] = True
@@ -2304,13 +2247,16 @@ def _render_crypto_overview():
         if reg.get("ETF净流"):
             seg.append(
                 f"<span style='color:var(--fa-text);font-weight:600'>"
-                f"ETF资金流 {reg['ETF净流']}</span>"
+                f"美国现货比特币 ETF {reg['ETF净流']}</span>"
+                f"<span style='color:var(--fa-faint)'>（{_esc(reg['ETF统计日期'])}，美东交易日）</span>"
                 f"<span style='color:var(--fa-faint)'>（场外增量资金的正规入口）</span>")
         if seg:
             st.markdown(
                 "<div style='font-size:var(--fs-xs);margin:0 0 14px;line-height:1.9'>"
                 + "<br>".join(seg) + "</div>",
                 unsafe_allow_html=True)
+    if "BTC主导率" not in reg or "ETF净流" not in reg:
+        st.caption("部分市场结构指标尚未从数据源取得。")
     _render_stock_movers_cards(df[["代码", "名称", "最新价", "涨跌幅"]], "CC")
 
 
@@ -2579,7 +2525,7 @@ def _render_macro_strip():
         # 持仓卡片是同一套做法：整页导航而不是 st.button——Streamlit 的按钮在
         # 这种密集横排里会各自占一个 block，排版就散了，而且点击要等一次
         # rerun 往返。
-        href = f"?open_macro={urllib.parse.quote(name)}{_auth_qs()}"
+        href = f"?open_macro={urllib.parse.quote(name)}"
         # 7日迷你走势（2026-09-13）。这一条改造前是六个孤立的数字：VIX 15.84、
         # 美债 4.97%、铜 6.55……每个都只回答"现在多少"，而这六项之所以摆在
         # 首页最上面，是当"今天市场大环境是什么状态"的背景板用的——一个孤立
@@ -2836,7 +2782,6 @@ def _render_hot_sectors(market: str):
             href = (
                 f"?open_sector={urllib.parse.quote(str(row['板块']))}"
                 f"&open_sector_market={urllib.parse.quote(market)}"
-                f"{_auth_qs()}"
             )
             st.markdown(
                 f"<a class='sector-card-link' href='{href}' target='_self'>{inner}</a>",
@@ -3032,7 +2977,6 @@ def _render_home_map():
                 f"?open_index_code={urllib.parse.quote(code)}"
                 f"&open_index_market={urllib.parse.quote(mkt)}"
                 f"&open_index_name={urllib.parse.quote(name)}"
-                f"{_auth_qs()}"
             )
 
     markers_js = []
@@ -4433,15 +4377,7 @@ def _render_my_page():
                         st.error("暂时无法退出登录，请稍后重试")
                         st.session_state["_token"] = _tok
                         return
-                try:
-                    del st.query_params["_auth"]
-                except Exception:
-                    pass
-                _cv1.html(
-                    '<script>try{window.parent.localStorage.removeItem("fa_auth_tok");'
-                    'window.parent.document.cookie="fa_auth_tok=; max-age=0; path=/";}catch(e){}</script>',
-                    height=1,
-                )
+                st.session_state["_sync_auth_cookie"] = True
                 st.session_state["logged_in"] = False
                 st.session_state.pop("user_email", None)
                 st.session_state.pop("_assistant_context", None)
@@ -4773,7 +4709,6 @@ def _render_my_page():
                 _href = (
                     f"?open_search={urllib.parse.quote(str(h.get('query','')))}"
                     f"&open_search_market={urllib.parse.quote(str(h.get('market') or 'A'))}"
-                    f"{_auth_qs()}"
                 )
                 st.markdown(
                     f"<a class='my-search-link' href='{_href}' target='_self'>"
@@ -5402,77 +5337,50 @@ def _render_ipo_perf_block(perf: dict, show_calculator: bool = True, key_suffix:
 
 @st.fragment
 def _render_ipo_briefs():
-    """港股新股认购专区。
-
-    2026-09-05用户要求。跟宏观专区同一个模式：数据和AI判断预先算好落库，
-    首页只读一行，不在渲染路径里跑AI。
-
-    列表只显示还没上市的——打新窗口过了之后这块内容对用户就没有行动价值了，
-    留在页面上只会占位置。认购截止日单独标出来并且做了紧迫度提示：新股最容易
-    错过的不是"不知道有这只"，是"知道但忘了截止日"。
-    """
-    try:
-        briefs = get_latest_ipo_briefs(limit=6)
-    except Exception:
-        briefs = []
-
-    import datetime as _d
-
-    st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
-
-    # 先摆近期整体表现，再列具体新股。顺序是有意的：打新最该先看的不是某一只
-    # 的招股书，而是"最近这个窗口打新整体赚不赚钱"——破发率六成的时候，单只
-    # 的基本面再好也要掂量一下。
+    """Show the HK listing calendar even when the offline analysis is missing."""
     try:
         perf = get_latest_ipo_performance()
     except Exception:
         perf = {}
+    if (perf or {}).get("stats"):
+        updated = _to_cn_dt(perf.get("created_at") or "")
+        if updated:
+            st.caption(f"首日表现统计截至 {updated:%Y-%m-%d}（北京时间）")
+        _render_ipo_perf_block(perf, show_calculator=True, key_suffix="hk")
 
-    # 简报不是在页面渲染时生成的。没有最近一次任务的时间，就不能把空列表
-    # 表述成“当前没有”；尤其是任务失效时，那会把“未知”伪装成“没有”。
-    updated_at = (perf or {}).get("created_at")
-    updated_text = ""
-    is_stale = True
-    if updated_at:
-        try:
-            updated = _d.datetime.fromisoformat(updated_at)
-            if updated.tzinfo is None:
-                updated = updated.replace(tzinfo=timezone.utc)
-            updated_text = updated.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
-            is_stale = (datetime.now(timezone.utc) - updated.astimezone(timezone.utc)) > timedelta(hours=24)
-        except (TypeError, ValueError):
-            pass
-    # 常规的"数据更新：X（北京时间）"和周末那条解释全部去掉——用户
-    # 2026-09-13："什么刷新时间刷新日期什么的时效性的话都可以删掉"。
-    # 这类时间戳每页都挂一条，累积起来是纯噪音，而且数据正常时它不回答任何
-    # 问题。ipo_brief 的定时任务是 `25 7 * * 1-5`，周末本来就不跑，所以周末
-    # 也不再提示。
-    #
-    # 只保留一种情况：**交易日**超过24小时没更新——那是真出问题了，不说
-    # 用户会把过期的认购清单当成当前的。这不是时效性噪音，是安全提示。
-    _today_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
-    _no_refresh_today = _today_cn.weekday() >= 5  # 5=周六 6=周日
-    if is_stale and not _no_refresh_today:
-        st.warning("新股数据超过24小时未更新，以下不应视为当前认购清单，请以券商页面为准。")
-    if not briefs:
-        st.caption("当前没有处于认购期、且尚未上市的港股新股。")
+    try:
+        calendar = get_ipo_calendar("HK", limit=30, strict=True)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        st.caption("暂未核实港股新股日历。")
         return
 
-    # 首日表现统计/散点/按月拆解跟美股共用同一个函数（见 _render_ipo_perf_block）。
-    _render_ipo_perf_block(perf, show_calculator=True, key_suffix="hk")
-    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
+    today = cn_now().date().isoformat()
+    upcoming = [
+        row for row in calendar
+        if (row.get("list_date") or "") >= today or (row.get("apply_end") or "") >= today
+    ]
+    if not upcoming:
+        st.caption("富途日历暂无认购或待上市的港股新股。")
+        return
 
-    st.markdown(
-        "<div style='font-size:var(--fs-xs);color:var(--fa-faint);margin:2px 0 4px'>"
-        "即将上市与认购中</div>", unsafe_allow_html=True)
-    st.markdown(
-        "<div style='font-size:var(--fs-xs);color:var(--fa-faint);margin:2px 0 10px'>"
-        "招股数据来自交易接口，保荐人／基石／超额认购／绿鞋回拨来自公开资讯，"
-        "资讯里没提到的一律标注未查到</div>",
-        unsafe_allow_html=True,
-    )
-
-    _render_ipo_brief_cards(briefs, market="HK")
+    try:
+        briefs = {row["symbol"]: row for row in get_latest_ipo_briefs(limit=30)}
+    except Exception:
+        briefs = {}
+    cards = [
+        {
+            **briefs.get(row["symbol"], {}),
+            "symbol": row["symbol"],
+            "name": row["name"],
+            "list_date": row["list_date"],
+            "apply_end": row["apply_end"],
+            "facts_json": json.dumps(row),
+        }
+        for row in upcoming
+    ]
+    st.markdown("**港股新股日历**")
+    st.caption("招股资料来自富途。认购截止日期以券商及招股文件为准。")
+    _render_ipo_brief_cards(cards, market="HK")
 
 
 def _render_ipo_brief_cards(briefs: list[dict], market: str = "HK"):
@@ -5489,7 +5397,7 @@ def _render_ipo_brief_cards(briefs: list[dict], market: str = "HK"):
       段名         见 _IPO_SECTIONS / _IPO_SECTIONS_US 上方那段注释。
     """
     import datetime as _dd
-    today = _dd.date.today()
+    today = cn_now().date()
     _sections = _IPO_SECTIONS_US if market == "US" else _IPO_SECTIONS
 
     for b in briefs:
@@ -5554,6 +5462,9 @@ def _render_ipo_brief_cards(briefs: list[dict], market: str = "HK"):
             f"{_esc(' · '.join(_meta))}{('　' + _esc(_due_txt)) if _due_txt else ''}</div></div>",
             unsafe_allow_html=True,
         )
+        if not parts and not b.get("sources_json"):
+            continue
+
         # key 必须带市场后缀：st.tabs 会把所有标签页的内容都渲染出来（不是点到
         # 才渲染），港股和美股同时在场，不加后缀会撞 key。
         with st.expander("展开详情"):
@@ -6938,10 +6849,12 @@ def _render_price_alerts_manager(email: str):
                    "价格到了会在盘中推微信给你。")
         return
 
-    active = [a for a in alerts if a["enabled"]]
+    active_count = sum(bool(alert["enabled"]) for alert in alerts)
+    triggered_count = sum(not alert["enabled"] and bool(alert.get("triggered_at")) for alert in alerts)
+    paused_count = len(alerts) - active_count - triggered_count
     st.caption(
-        f"生效中 {len(active)} 条，已触发 {len(alerts) - len(active)} 条——"
-        f"开盘时段检查，触发一次后自动停用。"
+        f"生效中 {active_count} 条，已触发 {triggered_count} 条，手动停用 {paused_count} 条。"
+        "提醒在开盘时段检查，触发后自动停用。"
     )
     _mk = {"A": "沪深", "HK": "港股", "US": "美股"}
     for a in alerts:

@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import akshare as ak
 import baostock as bs
@@ -167,6 +168,8 @@ def _sina_symbol(symbol: str) -> str:
     原规则把5开头的一律归到"其它→深市"，实际上是沪市的，会用错交易所前缀
     去查行情，直接查不到。加上"5"之后：沪市＝6/9(个股)+5(基金)，其余归深市，
     不影响任何已有的个股代码判断（没有深市个股代码是5开头的）。"""
+    if re.fullmatch(r"92[0-9]{4}", symbol):
+        return "bj"
     return "sh" if symbol.startswith(("5", "6", "9")) else "sz"
 
 
@@ -643,7 +646,7 @@ def get_southbound_flow() -> dict | None:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def get_limit_pool(kind: str = "up", limit: int = 10) -> pd.DataFrame:
+def get_limit_pool(kind: str = "up", limit: int = 10, trade_date: str | None = None) -> pd.DataFrame:
     """涨停股池(kind='up')/跌停股池(kind='down')，按涨跌幅排序取前 limit 条。只有沪深有这个概念。
 
     TTL之前跟着"涨跌闪烁"需求缩到过3秒，但那个功能所在的_render_a_share_
@@ -659,18 +662,80 @@ def get_limit_pool(kind: str = "up", limit: int = 10) -> pd.DataFrame:
     breaker_key = f"limit_pool_{kind}"
     if _breaker_open(breaker_key):
         return pd.DataFrame()
-    date_str = cn_now().strftime("%Y%m%d")
+    date_str = trade_date or cn_now().strftime("%Y%m%d")
     fn = ak.stock_zt_pool_em if kind == "up" else ak.stock_zt_pool_dtgc_em
     try:
         df = _with_retry(lambda: fn(date=date_str))
     except Exception:
         _breaker_trip(breaker_key)
         return pd.DataFrame()
-    if df is None or df.empty:
+    required = {"代码", "名称", "涨跌幅", "最新价"}
+    if df is None or df.empty or not required.issubset(df.columns):
         return pd.DataFrame()
-    df = df.sort_values("涨跌幅", ascending=(kind != "up")).head(limit)
+    df = df.assign(涨跌幅=pd.to_numeric(df["涨跌幅"], errors="coerce"),
+                   最新价=pd.to_numeric(df["最新价"], errors="coerce"))
+    df = df.dropna(subset=list(required)).sort_values("涨跌幅", ascending=(kind != "up")).head(limit)
     keep = [c for c in ("代码", "名称", "涨跌幅", "最新价", "换手率") if c in df.columns]
     return df[keep].reset_index(drop=True)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _confirmed_limit_quotes(kind: str, trade_date: str) -> pd.DataFrame:
+    """Rank candidates with Sina and verify the exact exchange limit in Tencent quotes."""
+    ascending = kind == "down"
+    rank_url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                "Market_Center.getHQNodeData")
+    try:
+        response = requests.get(
+            rank_url,
+            params={"node": "hs_a", "page": 1, "num": 80, "sort": "changepercent",
+                    "asc": int(ascending), "symbol": "", "_s_r_a": "page"},
+            timeout=4,
+        )
+        response.raise_for_status()
+        candidates = response.json()
+        symbols = [
+            row["symbol"] for row in candidates
+            if isinstance(row, dict) and re.fullmatch(r"(?:sh|sz|bj)[0-9]{6}", str(row.get("symbol")))
+        ]
+        if not symbols:
+            return pd.DataFrame()
+        quotes = requests.get("https://qt.gtimg.cn/q=" + ",".join(symbols), timeout=4)
+        quotes.raise_for_status()
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        return pd.DataFrame()
+
+    expected_codes = {symbol[2:] for symbol in symbols}
+    limit_field = 48 if ascending else 47
+    rows = []
+    for line in quotes.content.decode("gbk", errors="replace").splitlines():
+        fields = _tencent_quote_fields(line)
+        if not fields or len(fields) <= limit_field or fields[2] not in expected_codes:
+            continue
+        if re.fullmatch(r"[0-9]{14}", fields[30]) is None or fields[30][:8] != trade_date:
+            continue
+        try:
+            price, limit_price, change = map(float, (fields[3], fields[limit_field], fields[32]))
+        except ValueError:
+            continue
+        if 0 < price == limit_price < float("inf") and (change < 0 if ascending else change > 0):
+            rows.append({"代码": fields[2], "名称": fields[1], "最新价": price, "涨跌幅": change})
+    return pd.DataFrame(rows)
+
+
+def get_limit_pool_overview(kind: str, trade_date: str, expected_count: int | None,
+                            limit: int = 10) -> pd.DataFrame:
+    primary = get_limit_pool(kind, limit, trade_date)
+    if expected_count == 0 or len(primary) >= (min(expected_count, limit) if expected_count else 1):
+        return primary
+
+    confirmed = _confirmed_limit_quotes(kind, trade_date)
+    if confirmed.empty:
+        return primary
+    combined = pd.concat([primary, confirmed], ignore_index=True).drop_duplicates("代码")
+    combined = combined.sort_values("涨跌幅", ascending=(kind == "down")).head(limit).reset_index(drop=True)
+    combined.attrs["quote_fallback"] = bool(set(combined["代码"]) - set(primary.get("代码", [])))
+    return combined
 
 
 _HK_FAMOUS_CODES = [
@@ -1501,6 +1566,17 @@ def get_stock_history(symbol: str, start_date: str, end_date: str, frequency: st
     if market == "US":
         df = _with_retry(lambda: _fetch_history_us(symbol, start_date, end_date), throttle=False)  # 新浪
         return _append_today_bar(df, symbol, market) if frequency == "d" else df
+
+    if _sina_symbol(symbol) == "bj" and frequency in ("d", "w", "m"):
+        df = _with_retry(lambda: _fetch_history_sina(symbol, start_date, end_date),
+                         retries=1, backoff=2, throttle=False)
+        if frequency == "d":
+            return _append_today_bar(df, symbol, market)
+        periods = df["日期"].dt.to_period("W-FRI" if frequency == "w" else "M")
+        return df.groupby(periods).agg({
+            "日期": "last", "开盘": "first", "最高": "max",
+            "最低": "min", "收盘": "last", "成交量": "sum",
+        }).reset_index(drop=True)
 
     if frequency != "d":
         return _fetch_history_baostock(symbol, start_date, end_date, frequency)
@@ -3974,7 +4050,7 @@ def get_market_rank(kind: str, market: str = "HK", count: int = 10) -> list[dict
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def get_ipo_calendar(market: str = "HK", limit: int = 8) -> list[dict]:
+def get_ipo_calendar(market: str = "HK", limit: int = 8, *, strict: bool = False) -> list[dict]:
     """新股上市日历。支持 HK / US / A（沪深合并）。
 
     2026-09-13修：项目里统一用 "A" 表示沪深两市，但富途的枚举只有 SH 和 SZ，
@@ -3991,6 +4067,8 @@ def get_ipo_calendar(market: str = "HK", limit: int = 8) -> list[dict]:
     if mk is None:
         return []
     df = _unwrap_futu(_futu_call(lambda c: c.get_ipo_list(mk), timeout=20, default=None))
+    if df is None and strict:
+        raise RuntimeError("上市日历数据源暂未返回")
     if df is None or df.empty:
         return []
     out = []
@@ -4498,80 +4576,50 @@ def get_operational_efficiency(symbol: str, market: str) -> dict:
     return out
 
 
+def _btc_dominance() -> dict:
+    response = requests.get("https://api.coingecko.com/api/v3/global", timeout=4)
+    response.raise_for_status()
+    value = float(response.json()["data"]["market_cap_percentage"]["btc"])
+    return {"BTC主导率": value, "主导率来源": "CoinGecko"} if 0 < value <= 100 else {}
+
+
+def _btc_etf_flow() -> dict:
+    response = requests.get("https://farside.co.uk/btc/", timeout=5)
+    response.raise_for_status()
+    table = pd.read_html(io.StringIO(response.text), match=r"\bIBIT\b")[0]
+    total_column = next((col for col in table.columns
+                         if (col[0] if isinstance(col, tuple) else col) == "Total"), None)
+    if total_column is None:
+        return {}
+
+    dates = pd.to_datetime(table.iloc[:, 0], format="%d %b %Y", errors="coerce")
+    today = pd.Timestamp(datetime.now(ZoneInfo("America/New_York")).date())
+    totals = table[total_column].astype(str).str.strip().str.replace(",", "", regex=False)
+    totals = totals.str.replace(r"^\(([0-9.]+)\)$", r"-\1", regex=True)
+    amounts = pd.to_numeric(totals, errors="coerce")
+    reported = pd.DataFrame({"date": dates, "amount": amounts})
+    reported = reported[reported["date"].between(today - pd.Timedelta(days=10), today)].dropna()
+    if reported.empty:
+        return {}
+    row = reported.sort_values("date").iloc[-1]
+    amount = row["amount"]
+    if not -float("inf") < amount < float("inf"):
+        return {}
+    label = f"净流{'出' if amount < 0 else '入'} ${abs(amount):,.1f}M" if amount else "净流量 $0.0M"
+    return {"ETF净流": label, "ETF统计日期": row["date"].date().isoformat(), "ETF来源": "Farside Investors"}
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_crypto_regime() -> dict:
-    """加密市场的"结构"指标：BTC主导率、ETF资金流。
-
-    2026-09-06 接的。此前跟用户讲加密行情时明确说过这两个拿不到——
-    CoinGecko/CoinGlass 的页面是 JS 渲染的，r.jina.ai 读回来只有说明文字
-    没有数值。接了 Serper 之后能拿到了：搜索结果的摘要里直接带着数字
-    （"Bitcoin Dominance (BTC.D) is 59.2% ... Total crypto market cap:
-    $2.70T"、"Bitcoin ETF Net Flow (Sep 3, 2026) + $174.60M"）。
-
-    这两个指标回答的是价格本身答不了的问题：
-      主导率  资金在往BTC集中还是往山寨扩散。它下降说明风险偏好在抬升，
-              轮动进入外层；上升说明资金在避险回流。判断"现在在轮动哪
-              一层"，这比看20个币的涨跌幅有用得多。
-      ETF流向 场外增量资金的正规入口。持续净流入是新钱进场，净流出是
-              传统资金在撤。
-
-    数值从搜索摘要里正则提取，拿不到就留空——这类聚合数据宁可没有，
-    也不要给一个来源不明的数字。
-    """
-    import re as _re
-    out = {}
-    try:
-        import web_research
-    except Exception:
-        return out
-
-    # BTC 主导率
-    try:
-        hits = web_research.search("bitcoin dominance percentage today BTC.D current", limit=5)
-        for h in hits:
-            txt = f"{h.get('title','')} {h.get('snippet','')}"
-            m = _re.search(r"(?:dominance|BTC\.D)[^0-9]{0,40}(\d{2}\.\d)\s*%", txt, _re.I)
-            if not m:
-                m = _re.search(r"BTC[^0-9]{0,10}(\d{2}\.\d)\s*%", txt)
-            if m:
-                v = float(m.group(1))
-                if 30 <= v <= 80:          # 合理区间，挡掉误匹配
-                    out["BTC主导率"] = v
-                    out["主导率来源"] = h.get("domain", "")
-                    break
-    except Exception:
-        pass
-
-    # ETF 净流入
-    try:
-        hits = web_research.search("bitcoin ETF net flow today inflow million", limit=5)
-        for h in hits:
-            txt = f"{h.get('title','')} {h.get('snippet','')}"
-            m = _re.search(
-                r"[Nn]et\s+(?:flow|inflow|outflow)s?\D{0,30}?([+\-]?)\s*\$?\s*([\d,.]+)\s*"
-                r"(M|MM|million|B|bn|billion)",
-                txt, _re.I,
-            )
-            if not m:
-                continue
-            # 2026-09-11前端审计：这里原来是 m.group(0)[:60]，把正则匹配到的整段
-            # 英文原文直接塞进中文页面，实际渲染出来是"ETF资金流 net inflow of
-            # $234.5 million"这种半截英文。改成解析成数值再自己拼一句中文——
-            # 方向（净流入/净流出）取正则里的符号，没有符号就看关键词是
-            # inflow 还是 outflow。
+    """Fetch BTC market-cap share and the latest reported U.S. spot ETF flow."""
+    result = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for future in [pool.submit(_btc_dominance), pool.submit(_btc_etf_flow)]:
             try:
-                amount = float(m.group(2).replace(",", ""))
-            except ValueError:
+                result.update(future.result())
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
                 continue
-            if m.group(3).upper().startswith("B"):
-                amount *= 1000          # 统一换算成百万美元
-            negative = m.group(1) == "-" or _re.search(r"net\s+outflow", m.group(0), _re.I)
-            out["ETF净流"] = f"净流{'出' if negative else '入'} ${amount:,.1f}M"
-            out["ETF来源"] = h.get("domain", "")
-            break
-    except Exception:
-        pass
-    return out
+    return result
 
 
 @st.cache_data(ttl=20, show_spinner=False)
